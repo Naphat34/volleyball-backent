@@ -147,17 +147,7 @@ exports.action = async (req, res) => {
             }
         } else if (action === 'confirm') {
             if (match.status !== 'completed') throw httpError(409, 'ยืนยันผลได้หลังจบการแข่งขันเท่านั้น');
-            const config = parseConfig(match.manual_config);
-            const sets = (await connection.query('SELECT home_score, away_score, set_number FROM match_sets WHERE match_id=? AND end_time IS NOT NULL ORDER BY set_number', [match.id])).rows;
-            const needed = Math.ceil(config.maxSets / 2);
-            let home = 0, away = 0;
-            for (const [index, set] of sets.entries()) {
-                const target = Number(set.set_number) === config.maxSets ? config.decidingSetPoints : config.pointsPerSet;
-                if (Number(set.set_number) !== index + 1 || index >= config.maxSets || Math.min(set.home_score, set.away_score) < 0
-                    || home >= needed || away >= needed || Math.max(set.home_score, set.away_score) < target || Math.abs(set.home_score - set.away_score) < 2) throw httpError(409, 'คะแนนรายเซตไม่ตรงกติกา กรุณาตรวจสอบก่อนยืนยัน');
-                if (set.home_score > set.away_score) home++; else away++;
-            }
-            if (Math.max(home, away) !== needed) throw httpError(409, 'ผลเซตยังไม่ครบ กรุณาตรวจสอบก่อนยืนยัน');
+            await require('../utils/reviewValidation').validateScore(connection, match);
             await connection.query("UPDATE matches SET manual_lifecycle='confirmed' WHERE id=?", [match.id]);
         } else throw httpError(400, 'คำสั่งไม่ถูกต้อง');
         await writeAuditLog(req, `manual_match.${action}`, 'match', match.id, req.body, connection);

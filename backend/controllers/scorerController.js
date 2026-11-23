@@ -1,3 +1,4 @@
+const { loadScoreRules, isScoreValue, summarizeSets, readCompletedSets } = require('../utils/scoreResultRules');
 const { sqlDialect } = require('../utils/sqlDialect');
 const { getMatchTeamStaff } = require('../utils/matchTeamStaff');
 const { refreshTeamEntries, restoreSnapshot } = require('../utils/automaticEntryRoster');
@@ -537,13 +538,14 @@ module.exports = {
             const { state } = req.body; // รับ state ทั้งก้อนจาก frontend
 
             // ตรวจสอบว่า state เป็น object ที่ถูกต้อง
-            if (typeof state !== 'object' || state === null) {
+            if (typeof state !== 'object' || state === null || Array.isArray(state)
+                || (state.score !== undefined && ![state.score?.home, state.score?.away].every(isScoreValue))) {
                 return res.status(400).json({ error: 'Invalid state data provided.' });
             }
 
             // eScoreControl owns official state. Drop legacy VIS snapshots;
             // statistician retries/history live separately in matches.vis_state.
-            const { vis: _legacyVis, visOperations: _legacyOperations, ...officialState } = state;
+            const { vis: _legacyVis, visOperations: _legacyOperations, offlineAwaitingConfirmation: _offline, ...officialState } = state;
             officialState.scoringSource = 'escore';
             officialState.serverUpdatedAt = new Date().toISOString();
             const persisted = await db.query('SELECT live_state FROM matches WHERE id=?', [matchId]);
@@ -560,36 +562,30 @@ module.exports = {
                     ? savedState.courtStationRevision
                     : randomUUID();
             }
+            if (state.workflowStep === 'MATCH_FINISHED') {
+                const match = (await db.query('SELECT * FROM matches WHERE id=?', [matchId])).rows[0];
+                if (!match) return res.status(404).json({ error: 'Match not found' });
+                const sets = await readCompletedSets(db, matchId);
+                const result = summarizeSets(sets, await loadScoreRules(db, match));
+                const lastSet = sets.at(-1);
+                if (!result.winner || Number(state.setsWon?.home) !== result.home
+                    || Number(state.setsWon?.away) !== result.away
+                    || Number(state.score?.home) !== Number(lastSet.home_score)
+                    || Number(state.score?.away) !== Number(lastSet.away_score)) {
+                    return res.status(409).json({ error: 'Final state disagrees with the completed sets' });
+                }
+                officialState.completedSets = sets.map(set => ({
+                    set: Number(set.set_number),
+                    home: Number(set.home_score),
+                    away: Number(set.away_score),
+                    winner: Number(set.home_score) > Number(set.away_score) ? 'home' : 'away'
+                }));
+            }
             const statePayload = JSON.stringify(officialState);
             await db.query(
                 'UPDATE matches SET live_state = ? WHERE id = ?',
                 [statePayload, matchId]
             );
-
-            if (state.workflowStep === 'MATCH_FINISHED' && !officialState.offlineAwaitingConfirmation) {
-                const setsWonHome = Number(state.setsWon?.home) || 0;
-                const setsWonAway = Number(state.setsWon?.away) || 0;
-                let winnerTeamId = null;
-
-                if (setsWonHome !== setsWonAway) {
-                    const matchResult = await db.query(
-                        'SELECT home_team_id, away_team_id FROM matches WHERE id = ? LIMIT 1',
-                        [matchId]
-                    );
-                    const matchRow = matchResult.rows?.[0];
-                    winnerTeamId = setsWonHome > setsWonAway
-                        ? matchRow?.home_team_id
-                        : matchRow?.away_team_id;
-                }
-
-                await db.query(
-                    `UPDATE matches
-                     SET status = 'completed',
-                         winner_team_id = COALESCE(?, winner_team_id)
-                     WHERE id = ?`,
-                    [winnerTeamId || null, matchId]
-                );
-            }
 
             const io = req.app.get('io');
             if (io) {
@@ -599,7 +595,7 @@ module.exports = {
             res.json({ success: true, message: 'State updated.' });
         } catch (err) {
             console.error("Update Live State Error:", err);
-            res.status(500).json({ error: "Database error while updating live state." });
+            res.status(err.status || 500).json({ error: "Database error while updating live state." });
         }
     },
 
@@ -780,11 +776,16 @@ module.exports = {
                 local_event_id
             } = req.body;
 
+            if ((event_type === 'POINT' || score_home != null || score_away != null)
+                && ![score_home, score_away].every(isScoreValue)) {
+                return res.status(400).json({ error: 'Invalid event score' });
+            }
+
             // อัปเดตคะแนนสดเข้าระบบ Public แทนการบันทึกประวัติ VIS
             await db.query(`
                 UPDATE matches
                 SET team_a_score = ?, team_b_score = ?
-                WHERE id = ?
+                WHERE id = ? AND (status IS NULL OR status NOT IN ('completed', 'cancelled'))
             `, [score_home, score_away, matchId]);
 
             const io = req.app.get('io');
@@ -1407,6 +1408,34 @@ module.exports = {
                 return res.status(400).json({ error: "Missing set data" });
             }
 
+            const match = (await client.query('SELECT * FROM matches WHERE id=? FOR UPDATE', [matchId])).rows[0];
+            if (!match) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ error: 'Match not found' });
+            }
+            const rules = await loadScoreRules(client, match);
+            const sets = await readCompletedSets(client, matchId);
+            const existing = sets.find(set => Number(set.set_number) === Number(setNumber));
+            if (existing && (Number(existing.home_score) !== Number(homeScore) || Number(existing.away_score) !== Number(awayScore))) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ error: 'A completed set cannot be overwritten from the scorer console' });
+            }
+            const completed = existing ? sets : [...sets, { set_number: setNumber, home_score: homeScore, away_score: awayScore }];
+            const result = summarizeSets(completed, rules, 400);
+            const { home: homeSets, away: awaySets } = result;
+            const setScores = JSON.stringify(completed.map(set => `${set.home_score}-${set.away_score}`));
+            const isMatchFinished = Boolean(result.winner);
+            const winnerId = result.winner ? match[result.winner + '_team_id'] : null;
+            if (existing) {
+                await client.query('COMMIT');
+                return res.json({ success: true, currentSets: { home: homeSets, away: awaySets },
+                    nextSet: Number(setNumber) + 1, matchFinished: isMatchFinished, winner: winnerId });
+            }
+            if (['completed', 'cancelled'].includes(match.status)) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ error: 'Match is locked' });
+            }
+
             // 1️ ตรวจสอบว่ามีเซตนี้แล้วหรือยัง (กันกดซ้ำ)
             const existingSet = await client.query(
                 `SELECT id, home_score, away_score FROM match_sets WHERE match_id=? AND set_number=?`,
@@ -1414,14 +1443,14 @@ module.exports = {
             );
 
             if (existingSet.rows.length > 0) {
-                const existing = existingSet.rows[0];
+                const existingRow = existingSet.rows[0];
                 const hasStartTime = await hasTableColumn('match_sets', 'start_time');
                 await client.query(
                     `UPDATE match_sets
                      SET home_score = ?, away_score = ?, duration_minutes = ?, end_time = NOW()
                      ${hasStartTime ? ', start_time = COALESCE(start_time, NOW())' : ''}
                      WHERE id = ?`,
-                    [homeScore, awayScore, duration || 0, existing.id]
+                    [homeScore, awayScore, duration || 0, existingRow.id]
                 );
             } else {
                 await client.query(
@@ -1433,36 +1462,6 @@ module.exports = {
                     [matchId, setNumber, homeScore, awayScore, duration || 0]
                 );
             }
-
-            // 3️ คำนวณจำนวนเซตที่ชนะจาก match_sets จริง
-            const setsResult = await client.query(
-                `
-        SELECT
-        SUM(CASE WHEN home_score > away_score THEN 1 ELSE 0 END) AS home_sets,
-        SUM(CASE WHEN away_score > home_score THEN 1 ELSE 0 END) AS away_sets
-        FROM match_sets
-        WHERE match_id = ?
-        `,
-                [matchId]
-            );
-
-            const homeSets = parseInt(setsResult.rows[0].home_sets);
-            const awaySets = parseInt(setsResult.rows[0].away_sets);
-
-            // 4️ ดึง score รายเซต
-            const allSets = await client.query(
-                `
-        SELECT home_score, away_score
-        FROM match_sets
-        WHERE match_id = ?
-        ORDER BY set_number
-        `,
-                [matchId]
-            );
-
-            const setScores = JSON.stringify(
-                allSets.rows.map((s) => `${s.home_score}-${s.away_score}`)
-            );
 
             // 5️ อัปเดต matches
             await client.query(
@@ -1478,36 +1477,6 @@ module.exports = {
         `,
                 [homeSets, awaySets, setScores, matchId]
             );
-
-            // 6️⃣ ตรวจสอบว่าจบแมตช์หรือยัง
-            const matchInfo = await client.query(
-                `
-        SELECT m.home_team_id, m.away_team_id, m.match_setup, COALESCE(c.max_sets, m.max_sets, 5) as max_sets
-        FROM matches m
-        LEFT JOIN competitions c ON m.competition_id = c.id
-        WHERE m.id = ?
-        `,
-                [matchId]
-            );
-
-
-            const info = applyMatchSetup(matchInfo.rows[0]);
-
-            const maxSets = info.max_sets || 5;
-            const setsToWin = Math.ceil(maxSets / 2);
-
-            let isMatchFinished = false;
-            let winnerId = null;
-
-            if (homeSets >= setsToWin) {
-                isMatchFinished = true;
-                winnerId = info.home_team_id;
-            }
-
-            if (awaySets >= setsToWin) {
-                isMatchFinished = true;
-                winnerId = info.away_team_id;
-            }
 
             // 7️ ถ้าแมตช์จบ
             if (isMatchFinished) {
@@ -1537,14 +1506,14 @@ module.exports = {
                     home: homeSets,
                     away: awaySets,
                 },
-                nextSet: setNumber + 1,
+                nextSet: Number(setNumber) + 1,
                 matchFinished: isMatchFinished,
                 winner: winnerId,
             });
         } catch (err) {
             await client.query("ROLLBACK");
             console.error("EndSet Error:", err);
-            res.status(500).json({ error: err.message });
+            res.status(err.status || 500).json({ error: err.message });
         } finally {
             client.release();
         }

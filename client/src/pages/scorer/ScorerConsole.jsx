@@ -57,6 +57,7 @@ import StaffChallengeRequestModal from '../../components/scorer/modals/StaffChal
 // --- Modular Components ---
 import ChallengeConfirmModal from '../../components/scorer/modals/ChallengeConfirmModal';
 import ControlActionsPanel from '../../components/scorer/partials/ControlActionsPanel';
+import BenchDeskControls from '../../components/scorer/BenchDeskControls';
 import MatchHistorySidebar from '../../components/scorer/partials/MatchHistorySidebar';
 import TeamQuickControls from '../../components/scorer/partials/TeamQuickControls';
 import MobileTeamDrawer from '../../components/scorer/partials/MobileTeamDrawer';
@@ -4305,9 +4306,9 @@ function ScorerMatchConsole() {
                     </div>
 
                     {/* COURT VIEW CONTAINER */}
-                    <div className="scorer-court flex-1 relative overflow-hidden flex flex-col items-center justify-center gap-2 p-2">
+                    <div className="scorer-court flex-1 relative overflow-hidden flex flex-col items-center justify-center gap-3 p-2">
                         <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-slate-50 to-white pointer-events-none"></div>
-                        <div className="scorer-court-stage w-full flex-1 min-h-0 max-w-4xl max-h-[420px] relative z-10">
+                        <div className="scorer-court-stage relative z-10 w-full max-w-3xl shrink-0">
                             <CourtView
                                 jerseyTokens
                                 homePositions={!isSetupPhase ? (isHomeLeft ? homeLineup : awayLineup) : Array(6).fill(null)}
@@ -4328,13 +4329,9 @@ function ScorerMatchConsole() {
                             onClick={handleSwapCourtSide}
                             disabled={workflowStep === 'RALLY'}
                             title={workflowStep === 'RALLY' ? st('Cannot swap court side during rally') : st('Swap court side')}
-                            className="relative z-10 inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-black uppercase tracking-[0.16em] text-slate-700 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-slate-200 disabled:hover:bg-white disabled:hover:text-slate-700"
+                            className="relative z-10 inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-black uppercase tracking-[0.16em] text-slate-700 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-slate-200 disabled:hover:bg-white disabled:hover:text-slate-700"
                         >
                             <ArrowLeftRight size={16} strokeWidth={2.5} />{st("Swap court side")}</GuardedButton>
-                        <GuardedButton type="button" onClick={showCourtPins}
-                            className="relative z-10 ml-2 min-h-11 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700">
-                            {language === 'THA' ? 'จับคู่ iPad' : 'Pair iPad'}
-                        </GuardedButton>
                     </div>
 
                     {/* OVERLAYS */}
@@ -4425,6 +4422,18 @@ function ScorerMatchConsole() {
                         handleReplayRally={handleReplayRally}
                         matchData={matchData}
                     />
+                    {!isPreparedOffline && workflowStep !== 'MATCH_FINISHED' && (
+                        <BenchDeskControls key={networkMatchId} matchId={networkMatchId} thai={language === 'THA'}
+                            homeName={getScorerTeamName(matchData, 'home', language)}
+                            awayName={getScorerTeamName(matchData, 'away', language)}
+                            isHomeLeft={isHomeLeft}
+                            canSend={Boolean(firstServeSet1) && workflowStep !== 'COIN_TOSS' && liveSyncStatus === 'saved'}>
+                            <GuardedButton type="button" onClick={showCourtPins}
+                                className="rounded border border-slate-400 px-3 py-2">
+                                {language === 'THA' ? 'จับคู่ iPad' : 'Pair iPad'}
+                            </GuardedButton>
+                        </BenchDeskControls>
+                    )}
                 </section>
 
                 {/* Right Sidebar (Team Info) */}

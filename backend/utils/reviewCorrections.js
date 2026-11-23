@@ -1,5 +1,6 @@
 const {denied}=require('./accessScope');
 const {view,commandPayload}=require('./customVis');
+const { scoreRules, isWinningScore } = require('./scoreResultRules');
 const parse=value=>typeof value==='string'?JSON.parse(value):value||{};
 const copy=value=>JSON.parse(JSON.stringify(value));
 function editsFor(events,edits,domain){
@@ -17,8 +18,8 @@ function editsFor(events,edits,domain){
 }
 function replayScore(match,events,lineups,sets,competition,edits){
     const changed=editsFor(events,edits,'score');
-    const config=match.manual_owner_id?parse(match.manual_config):{...parse(competition.scoring_config),...parse(match.match_setup)};
-    const maxSets=Number(config.maxSets||competition.max_sets||match.max_sets||5),needed=Math.ceil(maxSets/2);
+    const rules = scoreRules(match, competition);
+    const needed = Math.ceil(rules.maxSets / 2);
     const completed=[],won={home:0,away:0};let finalLineups,finalServer;
     for(const [index,set]of sets.entries()){
         if(Number(set.set_number)!==index+1||won.home>=needed||won.away>=needed)throw denied('Invalid set sequence',409);
@@ -31,7 +32,6 @@ function replayScore(match,events,lineups,sets,competition,edits){
             onCourt[side]=ids;
         }
         let server=null,finished=false;const score={home:0,away:0};
-        const target=number===maxSets?Number(config.decidingSetPoints||config.deciding_set_points||15):Number(config.pointsPerSet||config.regular_set_points||25);
         for(const event of group){
             const details=copy(parse(event.details));
             const side=String(event.team_id)===String(match.home_team_id)?'home':String(event.team_id)===String(match.away_team_id)?'away':null;
@@ -43,7 +43,7 @@ function replayScore(match,events,lineups,sets,competition,edits){
                 details.previousServingTeam=server;details.isSideOut=server!==side;details.servingTeam=side;
                 if(server!==side)onCourt[side]=[...onCourt[side].slice(1),onCourt[side][0]];
                 server=side;details.newScore=copy(score);
-                finished=Math.max(score.home,score.away)>=target&&Math.abs(score.home-score.away)>=Number(config.win_by||2);
+                finished = isWinningScore(score, number, rules);
             }
             if(['SUBSTITUTION','SUBSTITUTION_BATCH','LIBERO_REPLACEMENT','LIBERO_SWAP'].includes(event.skill)){
                 if(!side)throw denied('Invalid replacement team',409);

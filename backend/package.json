@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "main": "server.js",
   "scripts": {
+    "test:score-rules": "node --test tests/scoreResultRules.test.js tests/scorerOfflineRules.test.js tests/reviewCorrections.test.js",
+    "test:bench": "node --test tests/benchStation.test.js",
     "test:team-data": "node --test tests/teamDataCenter.test.js tests/matchMasterData.test.js tests/automaticEntryRoster.test.js tests/teamRosterLock.postgres.test.js",
     "migrate:team-data:check": "node scripts/migrateTeamDataCenter.js",
     "migrate:team-data": "node scripts/migrateTeamDataCenter.js --apply",

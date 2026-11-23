@@ -40,6 +40,8 @@ router.get('/match/:matchId/state', scorerController.getLiveState);
 
 // Mutating scorer endpoints are reserved for scorer-console users, excluding administrators.
 const scorerWriteAccess = [authMiddleware.verifyApprovedToken, authMiddleware.canScoreMatches];
+router.get('/match/:matchId/bench', scorerWriteAccess, require('../controllers/benchStationController').deskStatus);
+router.post('/match/:matchId/bench', scorerWriteAccess, require('../controllers/benchStationController').desk);
 const scorerReadAccess = [authMiddleware.verifyApprovedToken, authMiddleware.canReadRecording];
 const settings = require('../controllers/matchSettingsController');
 router.get('/match/:matchId/settings', authMiddleware.verifyApprovedToken, settings.read);

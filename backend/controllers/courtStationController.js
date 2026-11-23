@@ -32,16 +32,26 @@ const isParticipant = (user, match) => user.role === 'team_staff'
 
 exports.isStationPaused = state => !state || pausedPhases.includes(state.workflowStep) || Boolean(state.offlineAwaitingConfirmation);
 
-exports.stationWriteGuard = () => {
+exports.stationWriteGuard = pairing => {
     const revision = sqlDialect(
         "JSON_UNQUOTE(JSON_EXTRACT(live_state, '$.courtStationRevision'))",
         "(live_state::jsonb ->> 'courtStationRevision')"
     );
+    const paired = pairing?.benchCourt
+        ? 'EXISTS (SELECT 1 FROM bench_stations b WHERE b.match_id = matches.id AND b.court_key = ? AND b.assignment_id = ?)'
+        : 'EXISTS (SELECT 1 FROM court_station_pairings p WHERE p.match_id = matches.id AND p.side = ? AND p.pairing_id = ? AND p.paired_user_id = ?)';
     return `EXISTS (SELECT 1 FROM matches WHERE id = ? AND ${revision} = ?
         AND LOWER(status) NOT IN ('completed', 'finished', 'cancelled')
-        AND EXISTS (SELECT 1 FROM court_station_pairings p WHERE p.match_id = matches.id AND p.side = ? AND p.pairing_id = ? AND p.paired_user_id = ?)
+        AND ${paired}
         AND NOT EXISTS (SELECT 1 FROM scorer_offline_sessions s WHERE s.match_id = matches.id AND s.released = 0 AND s.expires_at > ?))`;
 };
+
+exports.stationGuardParams = ({ params, stationRevision, stationPairing }) => [
+    params.matchId, stationRevision,
+    ...(stationPairing.benchCourt ? [stationPairing.benchCourt, stationPairing.assignment]
+        : [stationPairing.side, stationPairing.pairingId, stationPairing.userId]),
+    Date.now()
+];
 
 exports.status = async (req, res, next) => {
     try {

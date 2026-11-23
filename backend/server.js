@@ -70,6 +70,7 @@ app.get('/api/debug/uploads', require('./middleware/authMiddleware').verifyAppro
 // 2. Setup Routes SECOND
 // ==========================================
 app.post('/api/public-identifiers', require('./middleware/rateLimiter')({ windowMs: 60000, max: 300, keyPrefix: 'public-identifiers' }), require('./controllers/publicIdentifierController').resolve);
+app.use('/api/bench', require('./routes/benchStationRoutes'));
 app.use('/api', require('./middleware/publicUrl').publicUrl());
 app.use('/api', require('./middleware/accessBoundary').boundary);
 app.use('/api/competition-workflows', require('./routes/competitionWorkflowRoutes'));
@@ -220,6 +221,20 @@ function createSocketIo(server) {
     return target;
   };
   io.on('connection', (socket) => {
+    socket.on('watch_bench', async token => {
+      if (typeof token !== 'string' || token.length > 1024 || socket.benchWatchPending) return;
+      socket.benchWatchPending = true;
+      try {
+        const matchId = await require('./controllers/benchStationController').watchMatch(token);
+        if (!socket.connected) return;
+        for (const room of socket.rooms) if (room.startsWith('bench_match_')) socket.leave(room);
+        if (matchId) socket.join(`bench_match_${matchId}`);
+      } catch (error) {
+        console.error('Bench socket subscription failed:', error.code || error.name);
+      } finally {
+        socket.benchWatchPending = false;
+      }
+    });
     let checking=false;
     const revalidate=setInterval(async()=>{
       if(checking||!socket.lastJoin)return;checking=true;

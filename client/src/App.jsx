@@ -19,6 +19,7 @@ const MatchCentrePage = lazy(() => import('./pages/public/MatchCentrePage'));
 const PublicVisMatch = lazy(() => import('./pages/public/PublicVisMatch'));
 const ScorerConsole = lazy(() => import('./pages/scorer/ScorerConsole'));
 const TeamStaffConsole = lazy(() => import('./pages/scorer/TeamStaffConsole'));
+const BenchStation = lazy(() => import('./pages/scorer/BenchStation'));
 const AdminScorer = lazy(() => import('./pages/scorer/AdminScorer'));
 const AdminVis = lazy(() => import('./pages/vis/AdminVis'));
 const ScorerOfflineHome = lazy(() => import('./pages/scorer/ScorerOfflineHome'));
@@ -141,6 +142,7 @@ function App() {
           }
         />
         <Route path="/match/:matchId/referee" element={<ScoreViewReferee />} />
+        <Route path="/bench" element={<BenchStation />} />
         <Route path="/match/:matchId/viewer" element={<ScoreViewSpectator />} />
         <Route path="/scorer/:matchId/viewer" element={<ScoreViewSpectator />} />
         <Route path="/scoresheet/:matchId" element={<ScoreSheet />} />

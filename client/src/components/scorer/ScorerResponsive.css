@@ -10,6 +10,13 @@
     .scorer-center { position: relative; }
     .scorer-shell button { touch-action: manipulation; }
 
+    @media (min-width: 1536px) {
+        .scorer-shell .scorer-court { container-type: size; }
+        .scorer-shell .scorer-court-stage {
+            width: min(100%, max(0px, calc((100cqh - 3rem) * 538 / 300)));
+        }
+    }
+
     /* Three desktop sidebars need more room than an iPad Pro in landscape. */
     @media (max-width: 1535px) {
         .scorer-shell { overflow: hidden; }

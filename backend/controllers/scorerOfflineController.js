@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { fail } = require('../utils/visWorkflow');
 const { initialCheckpoint, checkOperation } = require('../utils/scorerOfflineRules');
 const { scorerCheckoutStatus } = require('../utils/scorerCheckoutStatus');
+const { loadScoreRules, summarizeSets, readCompletedSets } = require('../utils/scoreResultRules');
 const controllerFile = require.resolve('./scorerController');
 const controllerSource = fs.readFileSync(controllerFile, 'utf8');
 const handlers = { 'POST event': 'saveMatchEvent', 'POST toss': 'saveCoinToss', 'POST lineup': 'saveLineup',
@@ -65,6 +66,7 @@ function endpoint(action) {
             if (io) {
                 const saved = (await connection.query('SELECT live_state FROM matches WHERE id=?',[req.params.matchId])).rows[0];
                 io.to(`match_${req.params.matchId}`).emit('live_state_updated', parse(saved?.live_state) || {});
+                io.to(`bench_match_${req.params.matchId}`).emit('bench_match_updated');
                 if (!req.skipMatchUpdated) io.to(`match_${req.params.matchId}`).emit('match_updated', {id:req.params.matchId});
                 if (req.emitRoster) io.to(`match_${req.params.matchId}`).emit('roster_updated', {id:req.params.matchId});
                 for (const event of answer?.events || (answer?.event ? [answer.event] : [])) io.to(`match_${req.params.matchId}`).emit('match_event', event);
@@ -108,8 +110,8 @@ exports.checkout = endpoint(async (req, res, connection) => {
     // Repeat checkout from the same device must preserve receipts from ambiguous sends.
     if (!leaseCreated && current.fingerprint !== hash) fail('ข้อมูลเปลี่ยนระหว่างจอง กรุณาสำรองและตรวจสอบ', 409);
     if (leaseCreated) {
-        const sets = (await connection.query('SELECT * FROM match_sets WHERE match_id=?', [req.params.matchId])).rows;
-        const checkpoint = { ...initialCheckpoint(match, sets), checkoutToken: randomUUID() };
+        const sets = await readCompletedSets(connection, row.id);
+        const checkpoint = { ...initialCheckpoint(match, sets, await loadScoreRules(connection, row)), checkoutToken: randomUUID() };
         await connection.query(sqlDialect(`INSERT INTO scorer_offline_sessions (match_id,owner_id,device_id,expires_at,fingerprint,receipts,checkpoint,released)
         VALUES (?,?,?,?,?,'[]',?,0) ON DUPLICATE KEY UPDATE owner_id=VALUES(owner_id), device_id=VALUES(device_id), expires_at=VALUES(expires_at), fingerprint=VALUES(fingerprint),checkpoint=VALUES(checkpoint),receipts=JSON_ARRAY(), released=0`, `INSERT INTO scorer_offline_sessions (match_id,owner_id,device_id,expires_at,fingerprint,receipts,checkpoint,released)
         VALUES (?,?,?,?,?,'[]',?,0) ON CONFLICT (match_id) DO UPDATE SET owner_id=EXCLUDED.owner_id, device_id=EXCLUDED.device_id, expires_at=EXCLUDED.expires_at, fingerprint=EXCLUDED.fingerprint,checkpoint=EXCLUDED.checkpoint,receipts='[]'::jsonb, released=0`),
@@ -162,7 +164,8 @@ exports.sync = endpoint(async (req, res, connection) => {
     if ((pending.length || !operations.length) && (session.released || (req.body.fingerprint !== session.fingerprint && !prefix) || currentHash !== session.fingerprint)) fail('ข้อมูลทางการเปลี่ยน กรุณาสำรองและตรวจสอบ ห้ามเขียนทับอัตโนมัติ', 409);
     const controller = scopedController(connection);
     req.emitRoster = pending.some(op => op.path === 'roster');
-    let checkpoint = parse(session.checkpoint);
+    const match = (await connection.query('SELECT * FROM matches WHERE id=?', [req.params.matchId])).rows[0];
+    let checkpoint = { ...parse(session.checkpoint), ...await loadScoreRules(connection, match) };
     for (const op of pending) {
         const receiptHash = operationHash(op);
         checkpoint = checkOperation(checkpoint, op);
@@ -173,9 +176,13 @@ exports.sync = endpoint(async (req, res, connection) => {
             for (const item of receipts.filter(item => item.localEventId && !keep.has(item.localEventId))) {
                 await connection.query(sqlDialect("DELETE FROM match_events WHERE match_id=? AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE '{}' END,'$.local_event_id'))=? OR match_id=? AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE '{}' END,'$.batchLocalEventId'))=?", "DELETE FROM match_events WHERE match_id=? AND json_unquote(json_extract(CASE WHEN valid_json(details) THEN details ELSE '{}' END,'$.local_event_id'))=? OR match_id=? AND json_unquote(json_extract(CASE WHEN valid_json(details) THEN details ELSE '{}' END,'$.batchLocalEventId'))=?"), [req.params.matchId, item.localEventId, req.params.matchId, item.localEventId]);
             }
-            await connection.query('DELETE FROM match_sets WHERE match_id=? AND set_number>?', [req.params.matchId, state.completedSets?.length || 0]);
-            await connection.query("UPDATE matches SET status='live',winner_team_id=NULL,team_a_score=?,team_b_score=?,home_set_score=?,away_set_score=? WHERE id=?", [state.score.home,state.score.away,state.setsWon?.home || 0,state.setsWon?.away || 0,req.params.matchId]);
-            const setScores = Object.keys(checkpoint.completed).sort((a,b)=>Number(a)-Number(b)).map(key=>`${checkpoint.completed[key].home}-${checkpoint.completed[key].away}`);
+            const sets = Object.entries(checkpoint.completed).map(([number, score]) => ({
+                set_number: Number(number), home_score: score.home, away_score: score.away
+            }));
+            const result = summarizeSets(sets, checkpoint);
+            await connection.query('DELETE FROM match_sets WHERE match_id=? AND set_number>?', [req.params.matchId, sets.length]);
+            await connection.query("UPDATE matches SET status='live',winner_team_id=NULL,team_a_score=?,team_b_score=?,home_set_score=?,away_set_score=? WHERE id=?", [state.score.home,state.score.away,result.home,result.away,req.params.matchId]);
+            const setScores = sets.map(set => `${set.home_score}-${set.away_score}`);
             await connection.query('UPDATE matches SET set_scores=? WHERE id=?',[JSON.stringify(setScores),req.params.matchId]);
             await call(controller, 'updateLiveState', req, { state });
             receipts.push({ id: op.id,hash:receiptHash }); continue;
@@ -217,11 +224,16 @@ exports.confirm = endpoint(async (req,res,connection) => {
     const checkpoint = parse(session.checkpoint), wins = {home:0,away:0};
     Object.values(checkpoint.completed).forEach(score=>wins[score.home>score.away?'home':'away']++);
     if (Math.max(wins.home,wins.away)<Math.ceil(checkpoint.maxSets/2)) fail('การแข่งขันยังไม่จบ');
-    const match = (await connection.query('SELECT live_state FROM matches WHERE id=?',[req.params.matchId])).rows[0], state=parse(match.live_state);
+    const match = (await connection.query('SELECT * FROM matches WHERE id=?',[req.params.matchId])).rows[0], state=parse(match.live_state);
+    const result = summarizeSets(await readCompletedSets(connection, match.id), await loadScoreRules(connection, match));
+    if (!result.winner || result.home !== wins.home || result.away !== wins.away
+        || Number(match.home_set_score) !== result.home || Number(match.away_set_score) !== result.away) {
+        fail('ผลที่ซิงค์ไม่ตรงกับคะแนนรายเซตที่บันทึกไว้', 409);
+    }
     const score = checkpoint.scores[checkpoint.set];
     if (Number(state.score?.home)!==Number(score.home) || Number(state.score?.away)!==Number(score.away)) fail('คะแนนเปลี่ยนหลังซิงค์ กรุณาตรวจสอบก่อนยืนยัน',409);
     delete state.offlineAwaitingConfirmation;
-    await connection.query("UPDATE matches SET status='completed',winner_team_id=?,live_state=? WHERE id=?",[wins.home>wins.away?checkpoint.homeId:checkpoint.awayId,JSON.stringify(state),req.params.matchId]);
+    await connection.query("UPDATE matches SET status='completed',winner_team_id=?,live_state=? WHERE id=?",[match[result.winner + '_team_id'],JSON.stringify(state),req.params.matchId]);
     res.json({success:true});
 });
 exports.online = method => endpoint(async (req,res,connection) => {
@@ -229,13 +241,6 @@ exports.online = method => endpoint(async (req,res,connection) => {
         const manual = (await connection.query('SELECT * FROM matches WHERE id=? FOR UPDATE', [req.params.matchId])).rows[0];
         if (!manual || ['draft','confirmed'].includes(manual.manual_lifecycle)) fail('แมตช์ยังไม่พร้อมหรือยืนยันผลแล้ว',409);
         const config = typeof manual.manual_config === 'string' ? JSON.parse(manual.manual_config) : manual.manual_config;
-        if (method === 'endSet') {
-            const { setNumber, homeScore, awayScore } = req.body;
-            const target = Number(setNumber) === config.maxSets ? config.decidingSetPoints : config.pointsPerSet;
-            if (![setNumber,homeScore,awayScore].every(value => value != null && value !== '' && Number.isInteger(Number(value)))
-                || Number(setNumber)<1 || Number(setNumber)>config.maxSets || Math.min(homeScore,awayScore)<0
-                || Math.max(homeScore,awayScore)<target || Math.abs(homeScore-awayScore)<2) fail('คะแนนรายเซตไม่ตรงกับกติกาแมตช์',400);
-        }
         if (method === 'updateMatchOfficials' && req.body.has_challenge != null && Boolean(Number(req.body.has_challenge)) !== config.hasChallenge) fail('กติกา Challenge ถูกกำหนดไว้ในแมตช์แล้ว',409);
     }
     req.skipMatchUpdated = method === 'updateLiveState';

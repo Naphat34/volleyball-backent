@@ -1,3 +1,5 @@
+const { loadScoreRules, summarizeSets } = require('../utils/scoreResultRules');
+const { denied } = require('../utils/accessScope');
 const {attachScheduleSources} = require('../utils/workflowSchedule');
 const { assertAdminRecordingPolicy } = require('../utils/adminRecordingPolicy');
 const { sqlDialect } = require('../utils/sqlDialect');
@@ -7,7 +9,7 @@ const { writeAuditLog } = require('../utils/auditLogger');
 const { roleHasPermission } = require('../config/permissions');
 const { attachDashboardSummaries } = require('../utils/matchDashboard');
 const { applyMatchSetup } = require('../utils/matchSetup');
-const { stationWriteGuard } = require('./courtStationController');
+const { stationWriteGuard, stationGuardParams } = require('./courtStationController');
 
 const refereeRequestTypes = new Set(['TIMEOUT', 'SUBSTITUTION', 'CHALLENGE']);
 
@@ -79,12 +81,6 @@ const normalizeSetScores = (setScores) => {
         return { homePoints, awayPoints, label: `${homePoints}-${awayPoints}` };
     });
 };
-
-const countSetsWon = (sets) => sets.reduce((totals, setScore) => {
-    if (setScore.homePoints > setScore.awayPoints) totals.home += 1;
-    if (setScore.awayPoints > setScore.homePoints) totals.away += 1;
-    return totals;
-}, { home: 0, away: 0 });
 
 const parseRequestDetails = (details) => {
     if (!details) return null;
@@ -741,10 +737,7 @@ module.exports = {
             } = req.body;
 
             const beforeResult = await client.query(`
-                SELECT m.*, COALESCE(c.max_sets, m.max_sets, 5) AS max_sets
-                FROM matches m
-                LEFT JOIN competitions c ON m.competition_id = c.id
-                WHERE m.id = ?
+                SELECT * FROM matches WHERE id = ? FOR UPDATE
             `, [id]);
             if (beforeResult.rows.length === 0) {
                 await client.query('ROLLBACK');
@@ -753,18 +746,19 @@ module.exports = {
 
             // 1. อัปเดตข้อมูลหลักในตาราง matches
             const normalizedSets = normalizeSetScores(set_scores);
-            const calculatedSets = countSetsWon(normalizedSets);
-            const homeSetScore = normalizedSets.length > 0 ? calculatedSets.home : Number.parseInt(home_set_score, 10);
-            const awaySetScore = normalizedSets.length > 0 ? calculatedSets.away : Number.parseInt(away_set_score, 10);
-            const storedSetScores = JSON.stringify(normalizedSets.map((setScore) => setScore.label));
-            const maxSets = Number.parseInt(beforeResult.rows[0].max_sets, 10) || 5;
-            const setsToWin = Math.ceil(maxSets / 2);
+            const sets = normalizedSets.map(({ homePoints, awayPoints }, index) => ({
+                set_number: index + 1, home_score: homePoints, away_score: awayPoints
+            }));
+            const match = beforeResult.rows[0];
+            const result = summarizeSets(sets, await loadScoreRules(client, match), 400);
+            const {home: homeSetScore, away: awaySetScore} = result;
             const isCompleted = String(status).toLowerCase() === 'completed';
-            const winnerTeamId = isCompleted && homeSetScore >= setsToWin
-                ? beforeResult.rows[0].home_team_id
-                : isCompleted && awaySetScore >= setsToWin
-                    ? beforeResult.rows[0].away_team_id
-                    : null;
+            if (Number(home_set_score) !== homeSetScore || Number(away_set_score) !== awaySetScore
+                || isCompleted !== Boolean(result.winner)) {
+                throw denied('Match status or set totals disagree with the completed sets', 400);
+            }
+            const storedSetScores = JSON.stringify(normalizedSets.map(set => set.label));
+            const winnerTeamId = result.winner ? match[result.winner + '_team_id'] : null;
 
             await client.query(`
                 UPDATE matches
@@ -778,11 +772,11 @@ module.exports = {
             for (let i = 0; i < normalizedSets.length; i++) {
                 const setScore = normalizedSets[i];
                 await client.query(sqlDialect(`
-                    INSERT INTO match_sets (match_id, set_number, home_score, away_score)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO match_sets (match_id, set_number, home_score, away_score, end_time)
+                    VALUES (?, ?, ?, ?, NOW())
                 `, `
-                    INSERT INTO match_sets (match_id, set_number, home_score, away_score)
-                    VALUES (?, ?, ?, ?) RETURNING id`), [id, i + 1, setScore.homePoints, setScore.awayPoints]);
+                    INSERT INTO match_sets (match_id, set_number, home_score, away_score, end_time)
+                    VALUES (?, ?, ?, ?, NOW()) RETURNING id`), [id, i + 1, setScore.homePoints, setScore.awayPoints]);
             }
             const afterResult = await client.query('SELECT * FROM matches WHERE id = ?', [id]);
             await writeAuditLog(req, 'match.result_update', 'match', id, {
@@ -804,7 +798,7 @@ module.exports = {
         } catch (err) {
             await client.query('ROLLBACK'); // ย้อนกลับถ้ามี Error
             console.error("Update Match Result Error:", err);
-            res.status(err.status || err.statusCode || 500).json({ error: err.statusCode ? err.message : "Database error" });
+            res.status(err.status || err.statusCode || 500).json({ error: (err.status || err.statusCode) ? err.message : "Database error" });
         } finally {
             client.release();
         }
@@ -949,11 +943,10 @@ module.exports = {
 
             const params = [matchId, team_id, request_type, details ? JSON.stringify(details) : null];
             const values = req.stationRevision
-                ? `SELECT ?, ?, ?, 'PENDING', ?, NOW() WHERE ${stationWriteGuard()}`
+                ? `SELECT ?, ?, ?, 'PENDING', ?, NOW() WHERE ${stationWriteGuard(req.stationPairing)}`
                 : "VALUES (?, ?, ?, 'PENDING', ?, NOW())";
             if (req.stationRevision) {
-                const { side, pairingId, userId } = req.stationPairing;
-                params.push(matchId, req.stationRevision, side, pairingId, userId, Date.now());
+                params.push(...stationGuardParams(req));
             }
             const result = await db.query(
                 `INSERT INTO match_requests (match_id, team_id, request_type, status, details, created_at)
@@ -1002,14 +995,18 @@ module.exports = {
             const { status, details } = req.body;
             const isScorer = roleHasPermission(req.user?.role, 'match.score');
             const userTeamId = req.stationTeamId ?? req.user?.team_id;
+            const benchChallengeDetails = req.stationPairing?.benchCourt && status === undefined
+                && details && [true, false, null].includes(details.lastAction)
+                && (details.reason === null || (typeof details.reason === 'string' && details.reason.length <= 200))
+                && Object.keys(details).every(key => ['lastAction', 'reason', 'submittedAt'].includes(key));
 
             if (!isScorer) {
-                if (status !== 'REJECTED' || details !== undefined || !userTeamId) {
+                if ((!benchChallengeDetails && (status !== 'REJECTED' || details !== undefined)) || !userTeamId) {
                     return res.status(403).json({ error: 'Team staff can only cancel their own pending requests' });
                 }
 
                 const requestRes = await db.query(
-                    'SELECT team_id, status FROM match_requests WHERE id = ? AND match_id = ?',
+                    'SELECT team_id, status, request_type FROM match_requests WHERE id = ? AND match_id = ?',
                     [requestId, matchId]
                 );
                 const pendingRequest = requestRes.rows[0];
@@ -1017,6 +1014,7 @@ module.exports = {
                 if (String(pendingRequest.team_id) !== String(userTeamId)) {
                     return res.status(403).json({ error: 'You can only cancel your own team requests' });
                 }
+                if (benchChallengeDetails && pendingRequest.request_type !== 'CHALLENGE') return res.sendStatus(403);
                 if (String(pendingRequest.status).toUpperCase() !== 'PENDING') {
                     return res.status(409).json({ error: 'Only pending requests can be cancelled' });
                 }
@@ -1057,9 +1055,8 @@ module.exports = {
             params.push(requestId, matchId);
             query += updates.join(', ') + ` WHERE id = ? AND match_id = ?`;
             if (req.stationRevision) {
-                query += ` AND team_id = ? AND status = 'PENDING' AND ${stationWriteGuard()}`;
-                const { side, pairingId, userId } = req.stationPairing;
-                params.push(req.stationTeamId, matchId, req.stationRevision, side, pairingId, userId, Date.now());
+                query += ` AND team_id = ? AND status = 'PENDING' AND ${stationWriteGuard(req.stationPairing)}`;
+                params.push(req.stationTeamId, ...stationGuardParams(req));
             }
 
             const result = await db.query(query, params);

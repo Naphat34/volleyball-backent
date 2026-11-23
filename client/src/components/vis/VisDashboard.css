@@ -69,6 +69,7 @@
 .vd-match small,.vd-competition small { display:block; color:var(--vis-d92a1b7, #92a1b7); font-size:13px; line-height:1.45; }
 .vd-competition { max-width:300px; min-width:150px; color:var(--vis-d9faec3, #9faec3); font-size:14px; }
 .vd-score { width:60px; white-space:nowrap; font-variant-numeric:tabular-nums; color:var(--vis-dcbd5e1, #cbd5e1); }
+.vd-scorer-table .vd-score { width:280px; }
 .vd-score-details { min-width:155px; display:grid; gap:8px; padding:4px 0; }
 .vd-refresh-note { color:var(--vis-d9fb2cc, #9fb2cc); font-size:12px; margin:0 0 10px; }
 .vd-score-vis, .vd-score-official { display:grid; gap:2px; }

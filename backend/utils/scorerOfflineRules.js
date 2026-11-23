@@ -1,12 +1,13 @@
 const { fail } = require('./visWorkflow');
+const { isWinningScore, scoreRules } = require('./scoreResultRules');
 const copy = value => JSON.parse(JSON.stringify(value));
 const equalScore = (a,b) => Number(a?.home) === Number(b?.home) && Number(a?.away) === Number(b?.away);
-function initialCheckpoint(match, sets = []) {
+function initialCheckpoint(match, sets = [], rules = scoreRules(match)) {
     const state = typeof match.live_state === 'string' ? JSON.parse(match.live_state || '{}') : match.live_state || {};
     const set = Number(state.matchData?.currentSet || match.current_set || 1);
     return { set, scores: { [set]: state.score || { home: Number(match.team_a_score || 0), away: Number(match.team_b_score || 0) } },
         completed: Object.fromEntries(sets.filter(s => s.home_score != null && s.away_score != null).map(s => [s.set_number, {home:s.home_score,away:s.away_score}])),
-        homeId: match.home_team_id, awayId: match.away_team_id, maxSets: Number(match.max_sets || 5), history: [] };
+        homeId: match.home_team_id, awayId: match.away_team_id, ...rules, history: [] };
 }
 function checkOperation(previous, operation) {
     const state = copy(previous), body = operation.body || {};
@@ -25,8 +26,8 @@ function checkOperation(previous, operation) {
         if (!equalScore(state.scores[set], {home:body.score_home,away:body.score_away})) fail('คะแนนต้องเพิ่มจากเหตุการณ์ POINT ครั้งละหนึ่งแต้ม');
     }
     if (operation.path === 'end-set') {
-        const set = Number(body.setNumber), score = {home:Number(body.homeScore),away:Number(body.awayScore)}, target = set === state.maxSets ? 15 : 25;
-        if (!equalScore(score,state.scores[set]) || Math.max(score.home,score.away) < target || Math.abs(score.home-score.away) < 2) fail('คะแนนจบเซตไม่ผ่านกติกา');
+        const set = Number(body.setNumber), score = {home:Number(body.homeScore),away:Number(body.awayScore)};
+        if (!equalScore(score,state.scores[set]) || !isWinningScore(score, set, state)) fail('คะแนนจบเซตไม่ผ่านกติกา');
         state.completed[set] = score;
     }
     if (operation.path === 'state') {

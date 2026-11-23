@@ -106,12 +106,14 @@ export default function TeamStaffConsole() {
     );
 }
 
-function TeamStaffMatch({ station }) {
+export function TeamStaffMatch({ station }) {
     const displayNames = useDisplayNames();
     const ui = useUiTranslation();
     const { language } = useOptionalLanguage();
     const thai = language === 'THA';
-    const { matchId } = useParams();
+    const { matchId: routeMatchId } = useParams();
+    const { benchDevice, assignment, revision: benchRevision } = station;
+    const matchId = benchDevice ? station.matchId : routeMatchId;
     const navigate = useNavigate();
     const { side: stationSide, teamId: stationTeamId, token: stationToken, revision: stationRevision } = station;
     const stationLocked = Boolean(stationSide && !stationToken);
@@ -119,11 +121,12 @@ function TeamStaffMatch({ station }) {
     const requestConfig = useMemo(() => stationToken
         ? { headers: { 'X-Court-Station': stationToken, 'X-Court-Revision': stationRevision } }
         : undefined, [stationToken, stationRevision]);
-    const submitRequest = data => client.post(`${requestRoot}/request`, data, requestConfig);
-    const updateRequest = useCallback((requestId, data) => client.put(
-        `${requestRoot}/requests/${requestId}`, data,
-        requestConfig
-    ), [requestRoot, requestConfig]);
+    const benchRequest = useCallback((method, path, data) => api.bench(method, path, benchDevice,
+        { assignment, revision: benchRevision }, data), [benchDevice, assignment, benchRevision]);
+    const submitRequest = data => benchDevice ? benchRequest('post', 'request', data)
+        : client.post(`${requestRoot}/request`, data, requestConfig);
+    const updateRequest = useCallback((requestId, data) => benchDevice ? benchRequest('put', `requests/${requestId}`, data)
+        : client.put(`${requestRoot}/requests/${requestId}`, data, requestConfig), [benchDevice, benchRequest, requestRoot, requestConfig]);
 
     const [matchData, setMatchData] = useState(null);
     const [teamInfo, setTeamInfo] = useState(null);
@@ -249,7 +252,9 @@ function TeamStaffMatch({ station }) {
         const isCurrent = () => liveStateGateRef.current === source && source.gate.current(token);
         try {
             // 1. Fetch both Match and Live state in parallel to avoid multiple renders & stale data flash
-            const [matchRes, liveRes] = await Promise.all([
+            const benchData = benchDevice ? (await benchRequest('get', 'data')).data : null;
+            if (benchData) setIsConnected(true);
+            const [matchRes, liveRes] = benchData ? [{ data: benchData.match }, { data: benchData.state }] : await Promise.all([
                 api.getMatchById(matchId),
                 api.getLiveState(matchId)
             ]);
@@ -264,7 +269,7 @@ function TeamStaffMatch({ station }) {
             const isHome = String(m.home_team_id) === String(stationTeamId ?? user?.team_id);
             const isAway = String(m.away_team_id) === String(stationTeamId ?? user?.team_id);
 
-            const isParticipant = [m.home_team_id, m.away_team_id].some(id => String(id) === String(user?.team_id));
+            const isParticipant = benchDevice || [m.home_team_id, m.away_team_id].some(id => String(id) === String(user?.team_id));
             if (!isParticipant || (!isHome && !isAway)) {
                 Swal.fire({uiTextLocalized:true,title:ui('ไม่อนุญาตให้เข้าถึง'),text:ui('ทีมของคุณไม่มีส่วนเกี่ยวข้องกับการแข่งขันนี้'),icon:'error'});
                 navigate('/team-dashboard');
@@ -297,7 +302,7 @@ function TeamStaffMatch({ station }) {
             });
 
             // Only the match registration defines eligible players; never fall back to all team athletes.
-            const rosterRes = await api.getMatchRosterData(matchId).catch(error => {
+            const rosterRes = benchData ? { data: benchData.roster } : await api.getMatchRosterData(matchId).catch(error => {
                 if (liveStateGateRef.current === source && source.gate.currentRequest(token)) setRosterError(true);
                 throw error;
             });
@@ -335,7 +340,7 @@ function TeamStaffMatch({ station }) {
                 setLineup(hydrateLineupPlayers(myLineup, currentRoster));
             } else {
                 try {
-                    const lineupRes = await client.get(`/scorer/match/${matchId}/lineup`);
+                    const lineupRes = benchData ? { data: benchData.lineup } : await client.get(`/scorer/match/${matchId}/lineup`);
                     if (!isCurrent()) return;
                     const allLineups = lineupRes.data || [];
                     const teamLineupObj = allLineups.find(l => String(l.team_id) === String(stationTeamId ?? user.team_id));
@@ -346,7 +351,7 @@ function TeamStaffMatch({ station }) {
             }
 
             try {
-                const reqRes = stationLocked
+                const reqRes = benchData ? { data: benchData.pending } : stationLocked
                     ? { data: [] }
                     : await client.get(`${requestRoot}/requests/pending`, requestConfig);
                 if (!isCurrent()) return;
@@ -421,16 +426,17 @@ function TeamStaffMatch({ station }) {
             }
 
         } catch (err) {
+            if (benchDevice) setIsConnected(false);
             console.error("Error fetching staff data:", err);
         } finally {
             source.gate.finishPoll(token);
             if (liveStateGateRef.current === source) setIsLoading(false);
         }
-    }, [matchId, navigate, checkAndPromptLineup, ui, stationTeamId, stationLocked, requestRoot, requestConfig]);
+    }, [matchId, navigate, checkAndPromptLineup, ui, stationTeamId, stationLocked, requestRoot, requestConfig, benchDevice, benchRequest]);
 
     // --- EFFECT: SOCKET.IO FOR REAL-TIME UPDATES ---
     useEffect(() => {
-        if (!teamId || !teamSide) return;
+        if (benchDevice || !teamId || !teamSide) return;
         const source = liveStateGateRef.current;
         const socketMatchId = stationSide ? matchData?.id : matchId;
         if (!socketMatchId) return;
@@ -578,13 +584,13 @@ function TeamStaffMatch({ station }) {
             socket.off('match_updated');
             socket.disconnect();
         };
-    }, [matchId, matchData?.id, teamId, teamSide, fetchData, checkAndPromptLineup, ui, stationSide, stationLocked, stationToken]);
+    }, [matchId, matchData?.id, teamId, teamSide, fetchData, checkAndPromptLineup, ui, stationSide, stationLocked, stationToken, benchDevice]);
 
     useEffect(() => {
         fetchData();
-        const interval = setInterval(fetchData, 5000);
+        const interval = setInterval(fetchData, benchDevice ? 2000 : 5000);
         return () => clearInterval(interval);
-    }, [fetchData]);
+    }, [fetchData, benchDevice]);
 
     const handleRequest = async (type) => {
         const typeThai = type === 'TIMEOUT' ? 'เวลานอก' : 'ชาเลนจ์';
@@ -1167,8 +1173,8 @@ function TeamStaffMatch({ station }) {
         <>
             <ConnectionStatus label={thai ? 'ระบบ' : 'System'} connected={isConnected}
                 status={isConnected ? (thai ? 'ออนไลน์' : 'Online') : (thai ? 'กำลังเชื่อมต่อ' : 'Connecting')} />
-            <ConnectionStatus label={thai ? 'ผู้บันทึกคะแนน' : 'Scorer'} connected={isScorerConnected}
-                status={isScorerConnected ? (thai ? 'ออนไลน์' : 'Online') : (thai ? 'ออฟไลน์' : 'Offline')} />
+            {!benchDevice && <ConnectionStatus label={thai ? 'ผู้บันทึกคะแนน' : 'Scorer'} connected={isScorerConnected}
+                status={isScorerConnected ? (thai ? 'ออนไลน์' : 'Online') : (thai ? 'ออฟไลน์' : 'Offline')} />}
         </>
     );
 
@@ -1177,9 +1183,9 @@ function TeamStaffMatch({ station }) {
             <header className="sticky top-0 z-50 border-b border-slate-200 bg-white shadow-sm">
                 <div className="mx-auto w-full max-w-[1120px] px-4 pb-3 pt-[max(0.5rem,env(safe-area-inset-top))] sm:px-6">
                     <div className="flex min-w-0 items-center gap-3">
-                        <GuardedButton onClick={() => navigate(-1)} className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-blue-600" aria-label={ui("Back")}>
+                        {!benchDevice && <GuardedButton onClick={() => navigate(-1)} className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-blue-600" aria-label={ui("Back")}>
                             <ChevronLeft aria-hidden="true" />
-                        </GuardedButton>
+                        </GuardedButton>}
                         <h1 className="text-sm font-semibold text-slate-700 sm:text-base">{ui("Staff Console")}</h1>
                         {!waiting && <div className="ml-auto hidden flex-wrap justify-end gap-x-4 sm:flex" role="status">{connectionStatuses}</div>}
                     </div>

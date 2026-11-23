@@ -24,7 +24,7 @@ const apiClient = axios.create({
 
 apiClient.interceptors.request.use(
   async (config) => {
-    const token = getAuthToken();
+    const token = config.benchDevice ? null : getAuthToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -54,6 +54,15 @@ const customVis = id => String(id).startsWith('custom-') || isLocalVis(id);
 installScorerOffline(apiClient);
 const readCustomVis = async id => isLocalVis(id) ? { data: localView(await getLocal(id, { readOnly: true })) } : apiClient.get(`/vis-custom/${id}`);
 export const api = {
+  configureBench: (matchId, action) => apiClient.post(`/scorer/match/${matchId}/bench`, { action }),
+  getBenchDeskStatus: matchId => apiClient.get(`/scorer/match/${matchId}/bench`),
+  bench: (method, path, device, station, data) => apiClient.request({
+    method, url: `/bench/${path}`, withCredentials: false, benchDevice: true, data,
+    headers: {
+      'X-Bench-Device': device,
+      ...(station && { 'X-Bench-Assignment': station.assignment, 'X-Court-Revision': station.revision })
+    }
+  }),
   getCompetitionWorkflow: id => apiClient.get(`/competition-workflows/${id}`),
   updateCompetitionWorkflow: (id, action, data) => apiClient.post(`/competition-workflows/${id}/${action}`, data),
   accessSession: () => apiClient.get('/access/session'),
