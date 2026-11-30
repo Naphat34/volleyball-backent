@@ -53,6 +53,53 @@ apiClient.interceptors.response.use(
 const customVis = id => String(id).startsWith('custom-') || isLocalVis(id);
 installScorerOffline(apiClient);
 const readCustomVis = async id => isLocalVis(id) ? { data: localView(await getLocal(id, { readOnly: true })) } : apiClient.get(`/vis-custom/${id}`);
+
+// Live state is a full snapshot. Keep at most one PUT in flight per match and
+// replace a waiting snapshot with the newest one to avoid stale writes piling
+// up behind the server's match lock during slow requests.
+const liveStateSyncs = new Map();
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function drainLiveStateSync(matchId, slot) {
+  slot.running = true;
+  while (slot.pending) {
+    const item = slot.pending;
+    slot.pending = null;
+    try {
+      let response;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          response = await apiClient.put(`/scorer/match/${matchId}/state`, { state: item.state });
+          break;
+        } catch (error) {
+          const busy = error.response?.status === 409
+            && error.response?.data?.error === 'Match is busy; retry shortly';
+          if (!busy || attempt >= 2) throw error;
+          await wait(250 * (2 ** attempt) + Math.random() * 200);
+        }
+      }
+      item.resolve(response);
+    } catch (error) {
+      item.reject(error);
+    }
+  }
+  slot.running = false;
+  if (liveStateSyncs.get(matchId) === slot) liveStateSyncs.delete(matchId);
+}
+function queueLiveStateSync(matchId, state) {
+  const key = String(matchId);
+  let slot = liveStateSyncs.get(key);
+  if (!slot) {
+    slot = { running: false, pending: null };
+    liveStateSyncs.set(key, slot);
+  }
+  return new Promise((resolve, reject) => {
+    // A newer full snapshot replaces the pending one. Resolve the superseded
+    // caller so UI actions do not wait for state that will never be sent.
+    slot.pending?.resolve({ data: { coalesced: true } });
+    slot.pending = { state, resolve, reject };
+    if (!slot.running) void drainLiveStateSync(key, slot);
+  });
+}
 export const api = {
   configureBench: (matchId, action) => apiClient.post(`/scorer/match/${matchId}/bench`, { action }),
   getBenchDeskStatus: matchId => apiClient.get(`/scorer/match/${matchId}/bench`),
@@ -264,7 +311,7 @@ export const api = {
   getMatchLineup: (matchId) => apiClient.get(`/scorer/match/${matchId}/lineup`),
   saveMatchEvent: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/event`, data),
   getMatchEvents: (matchId) => apiClient.get(`/scorer/match/${matchId}/events`),
-  updateLiveState: (matchId, state) => apiClient.put(`/scorer/match/${matchId}/state`, { state }),
+  updateLiveState: (matchId, state) => queueLiveStateSync(matchId, state),
   getLiveState: (matchId) => apiClient.get(`/scorer/match/${matchId}/state`),
   getCourtStationStatus: (matchId, side, token) => apiClient.get(`/match/${matchId}/court-station/status`, {
     params: { side }, timeout: 4000, ...(token && { headers: { 'X-Court-Station': token } })
