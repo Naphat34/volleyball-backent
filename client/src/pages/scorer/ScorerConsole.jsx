@@ -2017,11 +2017,9 @@ function ScorerMatchConsole() {
                 setSetTimerStartedAt(null);
                 // 1. ดึงข้อมูลจาก backend (แก้ชื่อให้ตรงเผื่อไว้ด้วย)
 
-                // 2. คำนวณจำนวนเซตล่าสุดจากฝั่ง Frontend เอง (ปลอดภัยที่สุด)
-                const newSetsWon = {
-                    home: winnerCode === 'home' ? setsWon.home + 1 : setsWon.home,
-                    away: winnerCode === 'away' ? setsWon.away + 1 : setsWon.away
-                };
+                // The server validates each set against the official match rules
+                // and returns the authoritative set count and match-finished flag.
+                const newSetsWon = response.data.currentSets;
 
                 setSetsWon(newSetsWon);
                 setCompletedSets(prev => [...prev, {
@@ -2046,9 +2044,8 @@ function ScorerMatchConsole() {
                     }
                 });
 
-                // 3. เช็คการจบแมตช์จาก setsToWin ของ Frontend เลย (ชัวร์ 100%)
-                // ถ้าฝ่ายใดฝ่ายหนึ่งได้เซต >= ที่กำหนดไว้ (เช่น ได้ 2 เซต) ให้จบแมตช์ทันที
-                if (newSetsWon.home >= setsToWin || newSetsWon.away >= setsToWin) {
+                // Do not let possibly stale local settings finish the match early.
+                if (response.data.matchFinished) {
                     saveStateToHistory({
                         workflowStep: 'MATCH_FINISHED',
                         pendingSetWinner: null
