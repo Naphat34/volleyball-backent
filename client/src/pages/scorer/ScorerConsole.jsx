@@ -681,6 +681,12 @@ function ScorerMatchConsole() {
     const [lastSyncedAt, setLastSyncedAt] = useState(null);
     const liveSyncGenerationRef = useRef(0);
     const retryLiveStateRef = useRef(null);
+    const skipFirstLiveStateSyncRef = useRef(true);
+    const liveSyncMatchIdRef = useRef(matchId);
+    if (liveSyncMatchIdRef.current !== matchId) {
+        liveSyncMatchIdRef.current = matchId;
+        skipFirstLiveStateSyncRef.current = true;
+    }
     const [queueCount, setQueueCount] = useState(EventQueue.getQueue().length);
 
     // --- BUTTON CLASS HELPER ---
@@ -941,7 +947,7 @@ function ScorerMatchConsole() {
                 EventQueue.markSyncing(nextEvent.localId);
 
                 // Try to send to backend
-                await client.post(`/scorer/match/${nextEvent.matchPublicId || networkMatchId}/event`, {
+                await api.saveMatchEvent(nextEvent.matchPublicId || networkMatchId, {
                     set_number: nextEvent.details.set_number,
                     event_type: nextEvent.type,
                     team_id: nextEvent.details.team_id,
@@ -954,7 +960,7 @@ function ScorerMatchConsole() {
                 // Success -> Remove from queue
                 EventQueue.remove(nextEvent.localId);
             } catch (error) {
-                console.error("Sync failed for event:", nextEvent.localId, error);
+                console.error("Sync failed for event:", nextEvent.localId, error.response?.status, error.response?.data || error.message);
                 EventQueue.fail(nextEvent.localId);
                 if (error.response?.status === 404) missingMatchRef.current = true;
             } finally {
@@ -974,18 +980,20 @@ function ScorerMatchConsole() {
     }, [isSyncing, isLoading, matchLoadError, matchId, matchPublicId, networkMatchId]);
 
     const debounceTimeoutRef = useRef(null);
+    const matchDurationRef = useRef(matchDuration);
+    matchDurationRef.current = matchDuration;
 
     const createLiveState = useCallback((overrides = {}) => buildScorerLiveState({
         matchData, workflowStep, score, setsWon, timeouts, challenges, substitutions,
         servingTeam, isHomeLeft, homeRoster, awayRoster, homeLineup, awayLineup,
         homeLiberos, awayLiberos, homeLiberoSwaps, awayLiberoSwaps, teamColors,
-        showTimeoutTimer, timeoutStartTime, timeoutTeam, matchDuration, isTimerRunning, setTimerStartedAt,
+        showTimeoutTimer, timeoutStartTime, timeoutTeam, matchDuration: matchDurationRef.current, isTimerRunning, setTimerStartedAt,
         subTracker, referees, matchSignatures, currentChallengeReview, firstServeSet1, lineupSetup, completedSets, matchEvents
     }, overrides), [
         matchData, workflowStep, score, setsWon, timeouts, challenges, substitutions,
         servingTeam, isHomeLeft, homeRoster, awayRoster, homeLineup, awayLineup,
         homeLiberos, awayLiberos, homeLiberoSwaps, awayLiberoSwaps, teamColors,
-        showTimeoutTimer, timeoutStartTime, timeoutTeam, matchDuration, isTimerRunning, setTimerStartedAt,
+        showTimeoutTimer, timeoutStartTime, timeoutTeam, isTimerRunning, setTimerStartedAt,
         subTracker, referees, matchSignatures, currentChallengeReview, firstServeSet1, lineupSetup, completedSets, matchEvents
     ]);
 
@@ -1009,7 +1017,7 @@ function ScorerMatchConsole() {
                 matchData, workflowStep, score, setsWon, completedSets,
                 timeouts, challenges, substitutions, matchEvents, servingTeam,
                 homeRoster, awayRoster, homeLineup, awayLineup, homeLiberos, awayLiberos,
-                history, setsToWin, matchDuration, isTimerRunning, setTimerStartedAt, lastLiberoSwap, teamColors,
+                history, setsToWin, matchDuration: matchDurationRef.current, isTimerRunning, setTimerStartedAt, lastLiberoSwap, teamColors,
                 homeLiberoSwaps, awayLiberoSwaps, showTimeoutTimer, timeoutStartTime, timeoutTeam, subTracker,
                 matchSignatures, referees, postponedChallengeIds, currentChallengeReview, firstServeSet1
             };
@@ -1018,6 +1026,14 @@ function ScorerMatchConsole() {
             Object.entries(stateForLocalStorage).forEach(([key, value]) => {
                 localStorage.setItem(`match_${matchStorageId}_${key}`, JSON.stringify(value));
             });
+
+            // The first render after load contains the server-restored snapshot.
+            // Persist it locally, but do not echo it back as a new server write.
+            if (skipFirstLiveStateSyncRef.current) {
+                skipFirstLiveStateSyncRef.current = false;
+                setLiveSyncStatus('saved');
+                return;
+            }
 
             // 2. Save to backend for real-time sync with other devices
             // Create a smaller object for the live state to avoid sending large data like 'history'
@@ -1038,7 +1054,7 @@ function ScorerMatchConsole() {
                         if (!scorerOfflineActive(matchId)) setLastSyncedAt(Date.now());
                     }
                 } catch (error) {
-                    console.error('Failed to sync state to server:', error);
+                    console.error('Failed to sync state to server:', error.response?.status, error.response?.data || error.message);
                     if (error.response?.status === 404) missingMatchRef.current = true;
                     if (syncActive && generation === liveSyncGenerationRef.current) setLiveSyncStatus('error');
                 }
@@ -1051,7 +1067,7 @@ function ScorerMatchConsole() {
             clearTimeout(debounceTimeoutRef.current);
             syncActive = false;
         };
-    }, [matchId, networkMatchId, matchStorageId, isLoading, matchLoadError, matchData, workflowStep, score, setsWon, completedSets, timeouts, challenges, substitutions, matchEvents, servingTeam, isHomeLeft, homeRoster, awayRoster, homeLineup, awayLineup, homeLiberos, awayLiberos, history, setsToWin, matchDuration, isTimerRunning, setTimerStartedAt, homeLiberoSwaps, awayLiberoSwaps, lastLiberoSwap, teamColors, showTimeoutTimer, timeoutStartTime, timeoutTeam, subTracker, matchSignatures, referees, postponedChallengeIds, currentChallengeReview, firstServeSet1, createLiveState]);
+    }, [matchId, networkMatchId, matchStorageId, isLoading, matchLoadError, matchData, workflowStep, score, setsWon, completedSets, timeouts, challenges, substitutions, matchEvents, servingTeam, isHomeLeft, homeRoster, awayRoster, homeLineup, awayLineup, homeLiberos, awayLiberos, history, setsToWin, isTimerRunning, setTimerStartedAt, homeLiberoSwaps, awayLiberoSwaps, lastLiberoSwap, teamColors, showTimeoutTimer, timeoutStartTime, timeoutTeam, subTracker, matchSignatures, referees, postponedChallengeIds, currentChallengeReview, firstServeSet1, createLiveState]);
 
     // เก็บ ID ผู้เล่นที่ถูกเปลี่ยนตัวออกด้วยกรณีพิเศษ (บาดเจ็บ/ให้ออก) ห้ามลงเล่นทั้งนัด
     const [disqualifiedPlayers, setDisqualifiedPlayers] = useState(() => {
@@ -2238,7 +2254,7 @@ function ScorerMatchConsole() {
             if (result.isConfirmed) {
                 const lastState = history[history.length - 1];
                 if (scorerOfflineActive(matchId)) {
-                    try { await client.post(`/scorer/match/${networkMatchId}/undo`, { state: createLiveState(lastState), keepLocalIds: (lastState.matchEvents || []).map(event => event.local_event_id || event.id) }); }
+                    try { await api.undoMatch(networkMatchId, { state: createLiveState(lastState), keepLocalIds: (lastState.matchEvents || []).map(event => event.local_event_id || event.id) }); }
                     catch (error) { await Swal.fire({uiTextLocalized:true,title:st('ย้อนรายการไม่สำเร็จ'),text:st(error.message),icon:'error'}); return; }
                 }
 
@@ -2247,7 +2263,7 @@ function ScorerMatchConsole() {
                     const batch = matchEvents.find(event => event.metadata?.type === 'SUBSTITUTION_BATCH' && !keep.has(event.id));
                     if (batch) {
                         try {
-                            await client.post('/scorer/match/' + networkMatchId + '/undo-substitution-batch', { batchId: batch.local_event_id || batch.id, state: createLiveState(lastState) });
+                            await api.undoSubstitutionBatch(networkMatchId, { batchId: batch.local_event_id || batch.id, state: createLiveState(lastState) });
                             for (const queued of EventQueue.getQueue()) if (String(queued.matchId) === String(matchId) && queued.local_event_id === (batch.local_event_id || batch.id)) EventQueue.remove(queued.localId);
                             setQueueCount(EventQueue.getQueue().length);
                             markLocalStateUpdate();
@@ -2806,7 +2822,7 @@ function ScorerMatchConsole() {
                 })
             ]);
         } catch (error) {
-            console.error("Failed to save lineups to DB:", error);
+            console.error("Failed to save lineups to DB:", error.response?.status, error.response?.data || error.message);
             Swal.fire({uiTextLocalized:true,title:st('Warning'),text:st('บันทึก Lineup ลงฐานข้อมูลไม่สำเร็จ (แต่ยังเล่นต่อได้)'),icon:'warning'});
         }
 

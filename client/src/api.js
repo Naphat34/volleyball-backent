@@ -54,50 +54,55 @@ const customVis = id => String(id).startsWith('custom-') || isLocalVis(id);
 installScorerOffline(apiClient);
 const readCustomVis = async id => isLocalVis(id) ? { data: localView(await getLocal(id, { readOnly: true })) } : apiClient.get(`/vis-custom/${id}`);
 
-// Live state is a full snapshot. Keep at most one PUT in flight per match and
-// replace a waiting snapshot with the newest one to avoid stale writes piling
-// up behind the server's match lock during slow requests.
-const liveStateSyncs = new Map();
+// Scorer write routes share a server lock per match. Serialize them in this tab
+// so state snapshots, events and lineups do not contend with each other.
+const matchWriteQueues = new Map();
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function drainLiveStateSync(matchId, slot) {
-  slot.running = true;
-  while (slot.pending) {
-    const item = slot.pending;
-    slot.pending = null;
+async function runWithBusyRetry(run) {
+  for (let attempt = 0; ; attempt += 1) {
     try {
-      let response;
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          response = await apiClient.put(`/scorer/match/${matchId}/state`, { state: item.state });
-          break;
-        } catch (error) {
-          const busy = error.response?.status === 409
-            && error.response?.data?.error === 'Match is busy; retry shortly';
-          if (!busy || attempt >= 2) throw error;
-          await wait(250 * (2 ** attempt) + Math.random() * 200);
-        }
-      }
-      item.resolve(response);
+      return await run();
     } catch (error) {
-      item.reject(error);
+      const busy = error.response?.status === 409
+        && error.response?.data?.error === 'Match is busy; retry shortly';
+      if (!busy || attempt >= 2) throw error;
+      await wait(500 * (2 ** attempt) + Math.random() * 250);
+    }
+  }
+}
+async function drainMatchWrites(matchId, slot) {
+  slot.running = true;
+  while (slot.items.length) {
+    const item = slot.items.shift();
+    try {
+      const response = await runWithBusyRetry(item.run);
+      item.waiters.forEach(resolve => resolve(response));
+    } catch (error) {
+      item.waiters.forEach((_, index) => item.rejectors[index](error));
     }
   }
   slot.running = false;
-  if (liveStateSyncs.get(matchId) === slot) liveStateSyncs.delete(matchId);
+  if (matchWriteQueues.get(matchId) === slot) matchWriteQueues.delete(matchId);
 }
-function queueLiveStateSync(matchId, state) {
+function queueMatchWrite(matchId, run, coalesceKey = null) {
   const key = String(matchId);
-  let slot = liveStateSyncs.get(key);
+  let slot = matchWriteQueues.get(key);
   if (!slot) {
-    slot = { running: false, pending: null };
-    liveStateSyncs.set(key, slot);
+    slot = { running: false, items: [] };
+    matchWriteQueues.set(key, slot);
   }
   return new Promise((resolve, reject) => {
-    // A newer full snapshot replaces the pending one. Resolve the superseded
-    // caller so UI actions do not wait for state that will never be sent.
-    slot.pending?.resolve({ data: { coalesced: true } });
-    slot.pending = { state, resolve, reject };
-    if (!slot.running) void drainLiveStateSync(key, slot);
+    const last = slot.items.at(-1);
+    if (coalesceKey && last?.coalesceKey === coalesceKey) {
+      // Only coalesce adjacent full snapshots; never move a state write across
+      // a queued event or lineup operation.
+      last.run = run;
+      last.waiters.push(resolve);
+      last.rejectors.push(reject);
+    } else {
+      slot.items.push({ run, coalesceKey, waiters: [resolve], rejectors: [reject] });
+    }
+    if (!slot.running) void drainMatchWrites(key, slot);
   });
 }
 export const api = {
@@ -251,7 +256,7 @@ export const api = {
   // --- Categories ---
   getAllCategories: () => apiClient.get('/categories'),
 
-  saveCoinToss: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/toss`, data),
+  saveCoinToss: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/toss`, data)),
   getVisState: matchId => customVis(matchId) ? readCustomVis(matchId) : apiClient.get(`/scorer/match/${matchId}/vis`),
   getAdminVisOverview: () => apiClient.get('/admin/vis/overview', { timeout: 60000 }),
   getVisMatches: ({ fromServer = false, includeServerMatches = false, matchId = null } = {}) => loadVisMatchList({
@@ -307,11 +312,17 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   getMatchById: (id) => apiClient.get(`/scorer/match/${id}`),
-  saveLineup: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/lineup`, data),
+  saveLineup: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/lineup`, data)),
   getMatchLineup: (matchId) => apiClient.get(`/scorer/match/${matchId}/lineup`),
-  saveMatchEvent: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/event`, data),
+  saveMatchEvent: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/event`, data)),
+  undoMatch: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/undo`, data)),
+  undoSubstitutionBatch: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/undo-substitution-batch`, data)),
   getMatchEvents: (matchId) => apiClient.get(`/scorer/match/${matchId}/events`),
-  updateLiveState: (matchId, state) => queueLiveStateSync(matchId, state),
+  updateLiveState: (matchId, state) => queueMatchWrite(
+    matchId,
+    () => apiClient.put(`/scorer/match/${matchId}/state`, { state }),
+    'live-state'
+  ),
   getLiveState: (matchId) => apiClient.get(`/scorer/match/${matchId}/state`),
   getCourtStationStatus: (matchId, side, token) => apiClient.get(`/match/${matchId}/court-station/status`, {
     params: { side }, timeout: 4000, ...(token && { headers: { 'X-Court-Station': token } })
@@ -340,11 +351,11 @@ export const api = {
   getScorerLineJudges: () => apiClient.get('/scorer/line-judges'),
 
   // อัปเดตข้อมูลเจ้าหน้าที่ในแมตช์
-  updateMatchOfficials: (matchId, data) => apiClient.put(`/scorer/match/${matchId}/officials`, data),
+  updateMatchOfficials: (matchId, data) => queueMatchWrite(matchId, () => apiClient.put(`/scorer/match/${matchId}/officials`, data)),
   getMatchSettings: matchId => apiClient.get(`/scorer/match/${matchId}/settings`),
-  updateMatchSettings: (matchId, data) => apiClient.put(`/scorer/match/${matchId}/settings`, data),
-  endSet: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/end-set`, data),
-  startSet: (matchId, data) => apiClient.post(`/scorer/match/${matchId}/start-set`, data),
+  updateMatchSettings: (matchId, data) => queueMatchWrite(matchId, () => apiClient.put(`/scorer/match/${matchId}/settings`, data)),
+  endSet: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/end-set`, data)),
+  startSet: (matchId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/start-set`, data)),
   getMatchScoresheetData: async matchId => {
     if (!customVis(matchId)) return apiClient.get(`/scorer/match/${matchId}/scoresheet`);
     const response = await readCustomVis(matchId), saved = response.data;
@@ -356,9 +367,9 @@ export const api = {
     const response = await readCustomVis(matchId);
     return { ...response, data: { ...response.data.roster, match: response.data.match } };
   },
-  updateMatchRoster: (matchId, data) => apiClient.put(`/scorer/match/${matchId}/roster`, data),
-  createMatchTeamPlayer: (matchId, teamId, data) => apiClient.post(`/scorer/match/${matchId}/teams/${teamId}/players`, data),
-  updateMatchTeamPlayer: (matchId, teamId, playerId, data) => apiClient.put(`/scorer/match/${matchId}/teams/${teamId}/players/${playerId}`, data),
+  updateMatchRoster: (matchId, data) => queueMatchWrite(matchId, () => apiClient.put(`/scorer/match/${matchId}/roster`, data)),
+  createMatchTeamPlayer: (matchId, teamId, data) => queueMatchWrite(matchId, () => apiClient.post(`/scorer/match/${matchId}/teams/${teamId}/players`, data)),
+  updateMatchTeamPlayer: (matchId, teamId, playerId, data) => queueMatchWrite(matchId, () => apiClient.put(`/scorer/match/${matchId}/teams/${teamId}/players/${playerId}`, data)),
 };
 
 export default apiClient;

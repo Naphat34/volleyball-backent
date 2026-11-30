@@ -781,29 +781,6 @@ module.exports = {
                 return res.status(400).json({ error: 'Invalid event score' });
             }
 
-            // อัปเดตคะแนนสดเข้าระบบ Public แทนการบันทึกประวัติ VIS
-            await db.query(`
-                UPDATE matches
-                SET team_a_score = ?, team_b_score = ?
-                WHERE id = ? AND (status IS NULL OR status NOT IN ('completed', 'cancelled'))
-            `, [score_home, score_away, matchId]);
-
-            const io = req.app.get('io');
-            if (io) {
-                io.to(`match_${matchId}`).emit('match_updated', { id: matchId });
-            }
-
-            // อัปเดตตาราง matches หลัก (ถ้าจำเป็น เพื่อให้หน้า Public เห็นคะแนนรวม)
-            // *หมายเหตุ: ถ้าคุณไม่มีตาราง match_sets อาจจะต้องข้ามส่วนนี้ หรือแก้ query ให้ตรงกับระบบคุณ
-            /*
-            await db.query(`
-                UPDATE matches
-                SET home_set_score = (SELECT SUM(CASE WHEN home_score > away_score THEN 1 ELSE 0 END) FROM match_sets WHERE match_id = ?),
-                    away_set_score = (SELECT SUM(CASE WHEN away_score > home_score THEN 1 ELSE 0 END) FROM match_sets WHERE match_id = ?)
-                WHERE id = ?
-            `, [matchId, matchId, matchId]);
-            */
-
             // บันทึกเหตุการณ์ลงตาราง `match_events` เพื่อเก็บประวัติแบบ point-by-point
             let eventDetails = details || null;
             if (typeof eventDetails === 'string') {
@@ -813,14 +790,39 @@ module.exports = {
                     eventDetails = { note: eventDetails };
                 }
             }
+            const stableLocalEventId = local_event_id || eventDetails?.local_event_id || eventDetails?.localEventId || null;
+            if (stableLocalEventId) {
+                const duplicate = await db.query(sqlDialect(
+                    `SELECT id FROM match_events WHERE match_id=? AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE '{}' END,'$.local_event_id')),'')=? ORDER BY id LIMIT 1`,
+                    `SELECT id FROM match_events WHERE match_id=? AND COALESCE(details::jsonb->>'local_event_id','')=? ORDER BY id LIMIT 1`
+                ), [matchId, stableLocalEventId]);
+                if (duplicate.rows.length) {
+                    const existing = (await db.query('SELECT * FROM match_events WHERE id=?', [duplicate.rows[0].id])).rows[0];
+                    existing.local_event_id = stableLocalEventId;
+                    return res.json({ success: true, event: existing, deduplicated: true });
+                }
+            }
+            // A retried local event must not roll the public score back to an
+            // older snapshot; deduplicate before touching the match row.
+            await db.query(`
+                UPDATE matches
+                SET team_a_score = ?, team_b_score = ?
+                WHERE id = ? AND (status IS NULL OR status NOT IN ('completed', 'cancelled'))
+            `, [score_home, score_away, matchId]);
+
+            const io = req.app.get('io');
+            if (io) io.to(`match_${matchId}`).emit('match_updated', { id: matchId });
+
             if (eventDetails && typeof eventDetails === 'object') {
                 eventDetails = {
                     ...eventDetails,
                     vis: false,
                     scoringSource: 'escore',
                     event_type: event_type || explicitSkill || eventDetails.event_type || null,
-                    local_event_id: local_event_id || eventDetails.local_event_id || eventDetails.localEventId || null
+                    local_event_id: stableLocalEventId
                 };
+            } else if (stableLocalEventId) {
+                eventDetails = { local_event_id: stableLocalEventId, scoringSource: 'escore' };
             }
 
             const normalizedSkill = explicitSkill ? normalizeVisSkill(explicitSkill) : (event_type || null);

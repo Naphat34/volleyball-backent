@@ -40,12 +40,27 @@ class EventQueue {
         localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
     }
 
+    // A page refresh can interrupt an in-flight request after it was marked
+    // syncing. The server deduplicates by local_event_id, so retrying is safe.
+    static recoverInFlight() {
+        const queue = this.getQueue();
+        let changed = false;
+        for (const event of queue) {
+            if (event.status === 'syncing') {
+                event.status = 'pending';
+                changed = true;
+            }
+        }
+        if (changed) this.saveQueue(queue);
+    }
+
     /**
      * Gets the next item to sync (the oldest pending item).
      */
     static peek(matches = () => true) {
         const queue = this.getQueue();
-        return queue.find(e => e.status === 'pending' && matches(e)) || null;
+        const now = Date.now();
+        return queue.find(e => e.status === 'pending' && (!e.nextRetryAt || e.nextRetryAt <= now) && matches(e)) || null;
     }
 
     /**
@@ -78,6 +93,8 @@ class EventQueue {
         if (index !== -1) {
             queue[index].status = 'pending';
             queue[index].retryCount += 1;
+            const exponent = Math.min(queue[index].retryCount - 1, 5);
+            queue[index].nextRetryAt = Date.now() + Math.min(30000, 1000 * (2 ** exponent)) + Math.random() * 500;
             this.saveQueue(queue);
         }
     }
@@ -91,5 +108,7 @@ class EventQueue {
         this.saveQueue(queue);
     }
 }
+
+EventQueue.recoverInFlight();
 
 export default EventQueue;
