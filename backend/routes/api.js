@@ -9,6 +9,7 @@ const authMiddleware = require('../middleware/authMiddleware');
 const rateLimit = require('../middleware/rateLimiter');
 const { resolvePublicId } = require('../middleware/publicId');
 const validateRequest = require('../middleware/validateRequest');
+const objectStorage = require('../utils/objectStorage');
 
 // --- Imports Controllers ---
 const publicController = require('../controllers/publicController');
@@ -50,6 +51,9 @@ const buildUploadUrl = (req, folder, filename) => {
   const baseUrl = `${req.protocol}://${req.get('host')}`;
   return `${baseUrl}/uploads/${folder}/${filename}`;
 };
+const imageUploadErrorStatus = error => /2MB|valid image/i.test(error.message)
+  ? 400
+  : objectStorage.enabled() ? (error.status === 503 ? 503 : 502) : 500;
 
 const saveImageUpload = async (req, image, category) => {
   const folder = imageUploadFolders[category];
@@ -64,8 +68,13 @@ const saveImageUpload = async (req, image, category) => {
   if (buffer.length > 2 * 1024 * 1024) throw new Error('Image file must be 2MB or smaller');
 
   const targetDir = path.join(uploadDir, folder);
-  await fs.mkdir(targetDir, { recursive: true });
   const filename = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${imageExtensions[mimeType]}`;
+  if (objectStorage.enabled()) {
+    const { publicBucket } = objectStorage.config();
+    const stored = await objectStorage.upload({ bucket: publicBucket, key: `${folder}/${filename}`, buffer, contentType: mimeType });
+    return stored.publicUrl;
+  }
+  await fs.mkdir(targetDir, { recursive: true });
   await fs.writeFile(path.join(targetDir, filename), buffer);
   return buildUploadUrl(req, folder, filename);
 };
@@ -82,7 +91,7 @@ router.post('/auth/register/team-logo', rateLimit({ windowMs: 15 * 60 * 1000, ma
     const url = await saveImageUpload(req, req.body.image, 'team_logo');
     return res.json({ url });
   } catch (err) {
-    const status = /2MB|valid image/i.test(err.message) ? 400 : 500;
+    const status = imageUploadErrorStatus(err);
     return res.status(status).json({ error: err.message || 'Image upload failed' });
   }
 });
@@ -94,7 +103,7 @@ router.post('/upload-image', rateLimit({ windowMs: 15 * 60 * 1000, max: 10, keyP
     const url = await saveImageUpload(req, req.body.image, 'team_logo');
     return res.json({ url });
   } catch (err) {
-    const status = /2MB|valid image/i.test(err.message) ? 400 : 500;
+    const status = imageUploadErrorStatus(err);
     return res.status(status).json({ error: err.message || 'Image upload failed' });
   }
 });
@@ -145,7 +154,7 @@ router.post('/upload-image', rateLimit({ windowMs: 15 * 60 * 1000, max: 30, keyP
     return res.json({ url });
   } catch (err) {
     console.error('Image upload failed:', err);
-    const status = /2MB|valid image/i.test(err.message) ? 400 : 500;
+    const status = imageUploadErrorStatus(err);
     return res.status(status).json({ error: err.message || 'Image upload failed' });
   }
 });
@@ -160,14 +169,19 @@ router.post('/upload-player-document', authMiddleware.canManageOwnTeam, async (r
     const [, mimeType, base64Data] = match;
     const buffer = Buffer.from(base64Data, 'base64');
     if (buffer.length > 5 * 1024 * 1024) return res.status(400).json({ error: 'Document must be 5MB or smaller' });
-    const targetDir = path.join(playerDocumentDir, folder);
-    await fs.mkdir(targetDir, { recursive: true });
     const filename = `player-doc-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${documentExtensions[mimeType]}`;
-    await fs.writeFile(path.join(targetDir, filename), buffer);
+    if (objectStorage.enabled()) {
+      const { privateBucket } = objectStorage.config();
+      await objectStorage.upload({ bucket: privateBucket, key: `${folder}/${filename}`, buffer, contentType: mimeType });
+    } else {
+      const targetDir = path.join(playerDocumentDir, folder);
+      await fs.mkdir(targetDir, { recursive: true });
+      await fs.writeFile(path.join(targetDir, filename), buffer);
+    }
     res.json({ url: `/api/player-documents/${category}/${filename}` });
   } catch (err) {
     console.error('Player document upload failed:', err);
-    res.status(500).json({ error: 'Document upload failed' });
+    res.status(objectStorage.enabled() ? (err.status === 503 ? 503 : 502) : 500).json({ error: 'Document upload failed' });
   }
 });
 

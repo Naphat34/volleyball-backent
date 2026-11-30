@@ -6,6 +6,7 @@ const { visStatisticsSource } = require('../utils/visStatistics');
 const bcrypt = require('bcryptjs');
 const { writeAuditLog } = require('../utils/auditLogger');
 const { normalizeTeamGender } = require('../utils/teamGender');
+const objectStorage = require('../utils/objectStorage');
 const fs = require('fs');
 const path = require('path');
 
@@ -33,6 +34,15 @@ exports.getMyPlayerDocument = async (req, res) => {
       [req.user.id, documentUrl, documentUrl, documentUrl]
     );
     if (!ownedPlayer.rows.length) return res.status(404).json({ error: 'Document not found' });
+    if (objectStorage.enabled()) {
+      const { privateBucket } = objectStorage.config();
+      const key = folder ? `${folder}/${filename}` : filename;
+      const { buffer, contentType } = await objectStorage.download({ bucket: privateBucket, key });
+      res.set('Content-Type', contentType);
+      res.set('Cache-Control', 'private, no-store');
+      res.set('X-Content-Type-Options', 'nosniff');
+      return res.send(buffer);
+    }
     const documentPath = folder
       ? path.join(__dirname, '..', 'private_player_documents', folder, filename)
       : path.join(__dirname, '..', 'private_player_documents', filename);
